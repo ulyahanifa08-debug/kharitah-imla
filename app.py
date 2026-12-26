@@ -1,7 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+import difflib
 import html
 import hmac
 import json
 import re
+import time
 
 import pandas as pd
 import requests
@@ -157,7 +160,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Data latihan (setiap item disimpan sebagai elemen list agar aman & terhitung pasti)
+# Data latihan
 DATA_LATIHAN = {
     ("1", "mandzur"): {
         "judul": "٢. الإملاء المنظور — الباب الأول (الهمزة)",
@@ -167,7 +170,7 @@ DATA_LATIHAN = {
         ),
         "level": {
             "المستوى ١: كلمات مفردة (١٥ كلمة)": {
-                "satuan": "kata",
+                "tipe": "kata",
                 "mode_penilaian": "per kata (15 kata)",
                 "items": [
                     "اِجْتِمَاعٌ",
@@ -188,7 +191,7 @@ DATA_LATIHAN = {
                 ],
             },
             "المستوى ٢: جمل قصيرة (٧ جمل)": {
-                "satuan": "nomor kalimat",
+                "tipe": "kalimat",
                 "mode_penilaian": "per nomor kalimat (7 kalimat)",
                 "items": [
                     "اِجْتَمَعَ الطُّلَّابُ فِي الْقَاعَةِ لِإِعْدَادِ الْبَحْثِ الْعِلْمِيِّ.",
@@ -201,7 +204,7 @@ DATA_LATIHAN = {
                 ],
             },
             "المستوى ٣: نصوص أكاديمية (٣ فقرات)": {
-                "satuan": "nomor teks",
+                "tipe": "teks",
                 "mode_penilaian": "per nomor teks/paragraf (3 teks)",
                 "items": [
                     "تُعَدُّ قَوَاعِدُ الْإِمْلَاءِ مِنْ أَهَمِّ الْأُسُسِ الَّتِي يَعْتَمِدُ عَلَيْهَا الْبَاحِثُ فِي كِتَابَتِهِ الْأَكَادِيمِيَّةِ. فَكُلَّمَا اِسْتَوْعَبَ الطَّالِبُ مَوَاضِعَ هَمْزَةِ الْوَصْلِ وَالْقَطْعِ، اِرْتَفَعَتْ جَوْدَةُ نَصِّهِ وَقَلَّتْ أَخْطَاؤُهُ الْكِتَابِيَّةُ.",
@@ -212,6 +215,37 @@ DATA_LATIHAN = {
         },
     }
 }
+
+# Penjelasan kaidah cepat untuk fallback Level 1 (agar tetap informatif saat AI sibuk)
+KAIDAH_KATA = {
+    "اِجْتِمَاعٌ": "Hamzah Washal (tanpa kepala hamzah) karena masdar fi'il khumasi (اِجْتَمَعَ).",
+    "اِكْتِسَابٌ": "Hamzah Washal (tanpa kepala hamzah) karena masdar fi'il khumasi (اِكْتَسَبَ).",
+    "إِبْدَاعٌ": "Hamzah Qatha' di bawah alif (إ) karena masdar fi'il ruba'i (أَبْدَعَ) berharakat kasrah.",
+    "أَثَرٌ": "Hamzah Qatha' di atas alif (أ) karena isim biasa berharakat fathah (bukan asma' al-'asyarah).",
+    "تَأَمَّلَ": "Hamzah Mutawassithah di atas alif (أ) karena berharakat fathah setelah fathah.",
+    "مَسْؤُولٌ": "Hamzah Mutawassithah di atas waw (ؤ) karena dhammah setelah sukun (dhammah lebih kuat).",
+    "رَئِيسٌ": "Hamzah Mutawassithah di atas ya/nabirah (ئ) karena kasrah setelah fathah (kasrah lebih kuat).",
+    "بِئْرٌ": "Hamzah Mutawassithah di atas ya/nabirah (ئ) karena sukun setelah kasrah (kasrah lebih kuat).",
+    "مَلْجَأٌ": "Hamzah Mutariffah di atas alif (أ) karena huruf sebelumnya berharakat fathah.",
+    "دِفْءٌ": "Hamzah Mutariffah terpisah di atas garis (ء) karena huruf sebelumnya sukun.",
+    "اِسْتِنْتَاجٌ": "Hamzah Washal (tanpa kepala hamzah) karena masdar fi'il sudasi (اِسْتَنْتَجَ).",
+    "إِعْدَادٌ": "Hamzah Qatha' di bawah alif (إ) karena masdar fi'il ruba'i (أَعَدَّ) berharakat kasrah.",
+    "مُؤْتَمَرٌ": "Hamzah Mutawassithah di atas waw (ؤ) karena sukun setelah dhammah (dhammah lebih kuat).",
+    "هَيْئَةٌ": "Hamzah Mutawassithah di atas ya/nabirah (ئ) karena fathah setelah ya sukun.",
+    "ضَوْءٌ": "Hamzah Mutariffah terpisah di atas garis (ء) karena huruf sebelumnya waw sukun.",
+}
+
+TASHKEEL_RE = re.compile(
+    r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E4\u06E7-\u06E8\u06EA-\u06ED\u0640]"
+)
+PUNCT_RE = re.compile(r"[\.,،;؛!؟\?\"'«»\(\)\[\]\{\}:：—–\-]+")
+SPLIT_KATA_RE = re.compile(r"[\s،,;؛—–\-_/•·\.\(\)（）]+")
+PREFIX_NOMOR_RE = re.compile(r"^\s*(?:النص\s*)?([0-9٠-٩]+)\s*[\.\-\):：]\s*(.*)$")
+ANGKA_ARAB = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+# Normalisasi ini HANYA untuk mencocokkan posisi kata yang salah ketik, BUKAN untuk meluluskan jawaban
+HAMZAH_SEARCH_MAP = str.maketrans(
+    {"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ؤ": "ء", "ئ": "ء", "ة": "ه", "ى": "ي"}
+)
 
 
 def get_secret(key: str) -> str:
@@ -232,6 +266,20 @@ def fmt_pct(val: float) -> str:
     return f"{int(val)}%" if float(val).is_integer() else f"{val:.1f}%"
 
 
+def hapus_harakat(teks: str) -> str:
+    return TASHKEEL_RE.sub("", (teks or "")).strip()
+
+
+def bentuk_pencarian(teks: str) -> str:
+    return hapus_harakat(teks).translate(HAMZAH_SEARCH_MAP)
+
+
+def normalisasi_kalimat(teks: str) -> str:
+    s = hapus_harakat(teks)
+    s = PUNCT_RE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def bersihkan_json(teks: str) -> str:
     cleaned = (teks or "").strip()
     if cleaned.startswith("```"):
@@ -240,45 +288,240 @@ def bersihkan_json(teks: str) -> str:
     return cleaned.strip()
 
 
-def koreksi_dengan_ai(client, judul: str, nama_level: str, mode_penilaian: str, items: list, jawaban_siswa: str):
+def bandingkan_kata_kalimat(kunci: str, jawaban: str) -> str:
+    k_words = normalisasi_kalimat(kunci).split()
+    j_words = normalisasi_kalimat(jawaban).split()
+    sm = difflib.SequenceMatcher(None, k_words, j_words)
+    diff_list = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace":
+            salah = " ".join(j_words[j1:j2])
+            benar = " ".join(k_words[i1:i2])
+            diff_list.append(f"{salah} → {benar}")
+        elif tag == "delete":
+            kurang = " ".join(k_words[i1:i2])
+            diff_list.append(f"(kurang: {kurang})")
+        elif tag == "insert":
+            lebih = " ".join(j_words[j1:j2])
+            diff_list.append(f"(kelebihan: {lebih})")
+    if not diff_list:
+        return "Periksa kembali penulisan huruf dan kaidah hamzah pada item ini."
+    ringkas = "; ".join(diff_list[:6])
+    if len(diff_list) > 6:
+        ringkas += f"; dan {len(diff_list) - 6} bagian lainnya"
+    return f"Perbedaan terdeteksi: {ringkas}."
+
+
+def evaluasi_kata_lokal(items: list, jawaban_siswa: str):
+    tokens = [
+        t.strip()
+        for t in SPLIT_KATA_RE.split(jawaban_siswa)
+        if t.strip() and not re.fullmatch(r"[\d٠-٩]+", t.strip())
+    ]
+
+    key_exact = [hapus_harakat(k) for k in items]
+    key_search = [bentuk_pencarian(k) for k in items]
+    tok_exact = [hapus_harakat(t) for t in tokens]
+    tok_search = [bentuk_pencarian(t) for t in tokens]
+
+    hasil_peta = {}
+    used_tokens = set()
+
+    # Pass 1: cocok persis tanpa harakat (bentuk hamzah wajib tepat)
+    for k_idx in range(len(items)):
+        for t_idx, te in enumerate(tok_exact):
+            if t_idx in used_tokens:
+                continue
+            if te == key_exact[k_idx]:
+                used_tokens.add(t_idx)
+                hasil_peta[k_idx] = {
+                    "no": k_idx + 1,
+                    "kunci": items[k_idx],
+                    "jawaban": tokens[t_idx],
+                    "status": "benar",
+                    "catatan": "",
+                }
+                break
+
+    # Pass 2: cocokkan kata yang salah bentuk hamzah/ejaannya
+    unmatched_keys = [i for i in range(len(items)) if i not in hasil_peta]
+    for k_idx in list(unmatched_keys):
+        for t_idx, ts in enumerate(tok_search):
+            if t_idx in used_tokens:
+                continue
+            if ts == key_search[k_idx]:
+                used_tokens.add(t_idx)
+                unmatched_keys.remove(k_idx)
+                kaidah = KAIDAH_KATA.get(items[k_idx], "")
+                catatan = f"Seharusnya: {items[k_idx]}."
+                if kaidah:
+                    catatan += f" {kaidah}"
+                hasil_peta[k_idx] = {
+                    "no": k_idx + 1,
+                    "kunci": items[k_idx],
+                    "jawaban": tokens[t_idx],
+                    "status": "salah",
+                    "catatan": catatan,
+                }
+                break
+
+    # Pass 3: pencocokan mirip (typo ringan >= 0.60)
+    kandidat = []
+    for k_idx in unmatched_keys:
+        for t_idx, ts in enumerate(tok_search):
+            if t_idx in used_tokens:
+                continue
+            rasio = difflib.SequenceMatcher(None, key_search[k_idx], ts).ratio()
+            if rasio >= 0.60:
+                kandidat.append((rasio, k_idx, t_idx))
+    kandidat.sort(reverse=True)
+    for _, k_idx, t_idx in kandidat:
+        if k_idx in hasil_peta or t_idx in used_tokens:
+            continue
+        used_tokens.add(t_idx)
+        kaidah = KAIDAH_KATA.get(items[k_idx], "")
+        catatan = f"Seharusnya: {items[k_idx]}."
+        if kaidah:
+            catatan += f" {kaidah}"
+        hasil_peta[k_idx] = {
+            "no": k_idx + 1,
+            "kunci": items[k_idx],
+            "jawaban": tokens[t_idx],
+            "status": "salah",
+            "catatan": catatan,
+        }
+
+    # Sisanya dianggap tidak dijawab (salah)
+    rincian = []
+    for k_idx, kunci in enumerate(items):
+        if k_idx in hasil_peta:
+            rincian.append(hasil_peta[k_idx])
+        else:
+            rincian.append(
+                {
+                    "no": k_idx + 1,
+                    "kunci": kunci,
+                    "jawaban": "(Tidak dijawab)",
+                    "status": "salah",
+                    "catatan": "Item tidak dijawab oleh mahasiswa.",
+                }
+            )
+    return rincian
+
+
+def parse_input_bernomor(jawaban_siswa: str, tipe: str, total_item: int):
+    baris_list = jawaban_siswa.splitlines()
+    peta_bernomor = {}
+    nomor_aktif = None
+    ada_nomor = False
+
+    for baris in baris_list:
+        m = PREFIX_NOMOR_RE.match(baris)
+        if m:
+            nomor = int(m.group(1).translate(ANGKA_ARAB))
+            if 1 <= nomor <= total_item:
+                ada_nomor = True
+                nomor_aktif = nomor
+                isi = m.group(2).strip()
+                if nomor in peta_bernomor and isi:
+                    peta_bernomor[nomor] = (peta_bernomor[nomor] + " " + isi).strip()
+                elif isi:
+                    peta_bernomor[nomor] = isi
+                else:
+                    peta_bernomor.setdefault(nomor, "")
+                continue
+        if nomor_aktif is not None and baris.strip():
+            peta_bernomor[nomor_aktif] = (peta_bernomor[nomor_aktif] + " " + baris.strip()).strip()
+
+    if ada_nomor:
+        return True, {k: v for k, v in peta_bernomor.items() if v.strip()}
+
+    if tipe == "teks":
+        blok = [b.strip() for b in re.split(r"\n\s*\n", jawaban_siswa.strip()) if b.strip()]
+        if len(blok) == 1 and "\n" in blok[0]:
+            blok_baris = [b.strip() for b in blok[0].splitlines() if b.strip()]
+            if len(blok_baris) > 1:
+                blok = blok_baris
+    else:
+        blok = [b.strip() for b in baris_list if b.strip()]
+
+    return False, blok
+
+
+def evaluasi_kalimat_atau_teks_lokal(items: list, jawaban_siswa: str, tipe: str):
     total_item = len(items)
-    daftar_kunci = "\n".join([f"{i + 1}. {item}" for i, item in enumerate(items)])
+    ada_nomor, parsed = parse_input_bernomor(jawaban_siswa, tipe, total_item)
+    peta_jawaban = {}
 
-    prompt = f"""
-Kamu adalah dosen ahli Imla' bahasa Arab yang teliti, adil, dan ramah.
-Nilai jawaban mahasiswa untuk latihan: {judul} - {nama_level}.
-Mode penilaian: {mode_penilaian} (total wajib dinilai: tepat {total_item} item, nomor 1 sampai {total_item}).
+    if ada_nomor:
+        peta_jawaban = parsed
+    else:
+        blok = parsed
+        key_search = [bentuk_pencarian(normalisasi_kalimat(k)) for k in items]
+        used_keys = set()
+        used_blok = set()
 
-Kunci jawaban lengkap:
-{daftar_kunci}
+        # Jika ada yang cocok kuat ke nomor tertentu (meski tanpa angka nomor)
+        kandidat = []
+        for b_idx, teks in enumerate(blok):
+            ts = bentuk_pencarian(normalisasi_kalimat(teks))
+            for k_idx, ks in enumerate(key_search):
+                rasio = difflib.SequenceMatcher(None, ks, ts).ratio()
+                if rasio >= 0.50:
+                    kandidat.append((rasio, k_idx, b_idx))
+        kandidat.sort(reverse=True)
+        for _, k_idx, b_idx in kandidat:
+            if k_idx in used_keys or b_idx in used_blok:
+                continue
+            used_keys.add(k_idx)
+            used_blok.add(b_idx)
+            peta_jawaban[k_idx + 1] = blok[b_idx]
 
-Jawaban mahasiswa:
-\"\"\"
-{jawaban_siswa}
-\"\"\"
+        # Sisanya dipetakan berurutan
+        sisa_keys = [i + 1 for i in range(total_item) if i not in used_keys]
+        sisa_blok = [blok[i] for i in range(len(blok)) if i not in used_blok]
+        for nomor, teks in zip(sisa_keys, sisa_blok):
+            peta_jawaban[nomor] = teks
 
-Aturan penilaian ketat:
-1. Kamu WAJIB mengeluarkan tepat {total_item} elemen pada array "hasil", berurutan dari no 1 sampai no {total_item}.
-2. Untuk Level 1 (kata): cocokkan setiap kata pada kunci (mahasiswa boleh memisah kata dengan spasi, koma, tanda hubung, atau baris baru; urutan boleh berbeda). Jika kata yang sesuai ada dan bentuk hamzah serta hurufnya benar (abaikan ada/tidaknya harakat), status = "benar". Jika salah huruf, salah bentuk hamzah, atau tidak ditulis, status = "salah".
-3. Untuk Level 2 (kalimat) dan Level 3 (teks/paragraf): nilai PER NOMOR. Satu nomor hanya berstatus "benar" jika penulisan hamzah (Washal, Qatha', Mutawassithah, Mutariffah) dan seluruh kata/huruf penting pada nomor tersebut benar (abaikan perbedaan harakat dan tanda baca minor). Jika ada satu saja kesalahan hamzah/huruf/kata yang hilang, atau nomor tersebut tidak dijawab oleh mahasiswa, status = "salah". Jika mahasiswa tidak menulis angka nomor, cocokkan sesuai urutan tampilnya.
-4. Untuk setiap item yang status = "salah", jelaskan secara singkat dalam bahasa Indonesia letak kesalahannya (tunjukkan kata salah -> kata benar dan alasan kaidah hamzahnya), atau tulis "Item tidak dijawab oleh mahasiswa." jika kosong.
-5. Untuk item yang status = "benar", isi "catatan" dengan "" atau pujian singkat.
+    rincian = []
+    for idx, kunci in enumerate(items, start=1):
+        jawab = peta_jawaban.get(idx, "").strip()
+        if not jawab:
+            rincian.append(
+                {
+                    "no": idx,
+                    "kunci": kunci,
+                    "jawaban": "(Tidak dijawab)",
+                    "status": "salah",
+                    "catatan": "Item tidak dijawab oleh mahasiswa.",
+                }
+            )
+        elif normalisasi_kalimat(jawab) == normalisasi_kalimat(kunci):
+            rincian.append(
+                {
+                    "no": idx,
+                    "kunci": kunci,
+                    "jawaban": jawab,
+                    "status": "benar",
+                    "catatan": "",
+                }
+            )
+        else:
+            rincian.append(
+                {
+                    "no": idx,
+                    "kunci": kunci,
+                    "jawaban": jawab,
+                    "status": "salah",
+                    "catatan": bandingkan_kata_kalimat(kunci, jawab),
+                }
+            )
+    return rincian
 
-Kembalikan HANYA JSON valid dengan struktur persis seperti berikut:
-{{
-  "hasil": [
-    {{
-      "no": 1,
-      "jawaban": "teks jawaban mahasiswa untuk item ini, atau (Tidak dijawab)",
-      "status": "benar",
-      "catatan": ""
-    }}
-  ],
-  "motivasi": "1-2 kalimat motivasi dalam bahasa Indonesia yang ramah dan membangun."
-}}
-"""
-    try:
-        response = client.models.generate_content(
+
+def panggil_gemini_dengan_timeout(client, prompt: str, timeout_detik: int = 20):
+    def _call():
+        return client.models.generate_content(
             model="gemini-3.8-flash",
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -286,80 +529,104 @@ Kembalikan HANYA JSON valid dengan struktur persis seperti berikut:
                 temperature=0.1,
             ),
         )
-        raw_text = bersihkan_json(response.text)
-        data = json.loads(raw_text)
-        return data, None
-    except json.JSONDecodeError:
-        return None, "Format balasan AI tidak terbaca. Silakan tekan tombol Koreksi sekali lagi."
-    except Exception as e:
-        err_str = str(e)
-        if "API_KEY_INVALID" in err_str or "API key not valid" in err_str:
-            return None, (
-                "API Key Gemini tidak valid. Pastikan pemilik aplikasi sudah mengganti "
-                "`GEMINI_API_KEY` di Streamlit Cloud (Settings → Secrets) dengan key asli "
-                "dari Google AI Studio ([aistudio.google.com/apikey](https://aistudio.google.com/apikey))."
-            )
-        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-            return None, "Kuota AI sedang penuh sesaat. Tunggu beberapa saat lalu coba lagi."
-        return None, f"Terjadi kendala saat menghubungi AI: {err_str}"
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(_call)
+    try:
+        return future.result(timeout=timeout_detik)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
-def hitung_statistik(items: list, data_ai: dict):
-    total_item = len(items)
-    peta = {}
-    for entry in data_ai.get("hasil", []):
+def perkaya_penjelasan_dengan_ai(api_key: str, item_salah: list):
+    """Minta AI menjelaskan HANYA item salah yang benar-benar ditulis mahasiswa."""
+    if not item_salah:
+        return {}, None
+    if is_placeholder(api_key):
+        return {}, "Penjelasan AI dilewati karena `GEMINI_API_KEY` belum diisi; skor dihitung otomatis."
+
+    daftar_prompt = "\n".join(
+        [
+            f"- No {it['no']}: Kunci=\"{it['kunci']}\" | Jawaban=\"{it['jawaban']}\""
+            for it in item_salah
+        ]
+    )
+    prompt = f"""
+Kamu adalah dosen Imla' bahasa Arab yang ramah dan ringkas.
+Berikut daftar jawaban mahasiswa yang dinilai SALAH (perbandingan tanpa harakat):
+{daftar_prompt}
+
+Untuk setiap nomor, jelaskan singkat (1-2 kalimat bahasa Indonesia) letak kesalahan penulisan kata/hamzahnya (Washal, Qatha', Mutawassithah, atau Mutariffah) beserta bentuk yang benar.
+Kembalikan HANYA JSON valid:
+{{
+  "penjelasan": [
+    {{"no": 1, "catatan": "penjelasan singkat"}}
+  ]
+}}
+"""
+    client = genai.Client(api_key=api_key)
+    err_terakhir = None
+
+    for attempt in range(2):
         try:
-            nomor = int(entry.get("no"))
-            if 1 <= nomor <= total_item:
-                peta[nomor] = entry
-        except (TypeError, ValueError):
-            continue
+            response = panggil_gemini_dengan_timeout(client, prompt, timeout_detik=20)
+            data = json.loads(bersihkan_json(response.text))
+            hasil = {}
+            for ent in data.get("penjelasan", []):
+                try:
+                    no = int(ent.get("no"))
+                    cat = str(ent.get("catatan", "")).strip()
+                    if cat:
+                        hasil[no] = cat
+                except (TypeError, ValueError):
+                    continue
+            return hasil, None
+        except FutureTimeoutError:
+            err_terakhir = "Server AI merespons terlalu lama (timeout)."
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+        except Exception as e:
+            err_str = str(e)
+            if "API_KEY_INVALID" in err_str or "API key not valid" in err_str:
+                return {}, "API Key Gemini tidak valid; skor dan koreksi tetap dihitung otomatis tanpa catatan AI."
+            if "503" in err_str or "UNAVAILABLE" in err_str or "high demand" in err_str.lower():
+                err_terakhir = "Server AI sedang padat (503)."
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+            elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                return {}, "Kuota AI sedang penuh sesaat; skor dan koreksi tetap dihitung otomatis tanpa catatan AI."
+            else:
+                return {}, "Catatan AI tidak tersedia sementara; skor dan koreksi tetap dihitung otomatis."
 
-    rincian = []
-    for idx in range(1, total_item + 1):
-        kunci_asli = items[idx - 1]
-        ent = peta.get(idx)
-        if ent is None:
-            rincian.append(
-                {
-                    "no": idx,
-                    "kunci": kunci_asli,
-                    "jawaban": "(Tidak dijawab)",
-                    "status": "salah",
-                    "catatan": "Item tidak dijawab oleh mahasiswa.",
-                }
-            )
-        else:
-            status_raw = str(ent.get("status", "salah")).strip().lower()
-            status = "benar" if status_raw == "benar" else "salah"
-            jawaban = str(ent.get("jawaban", "")).strip() or "(Tidak dijawab)"
-            catatan = str(ent.get("catatan", "")).strip()
-            if status == "salah" and not catatan:
-                catatan = "Periksa kembali penulisan huruf dan kaidah hamzah pada item ini."
-            rincian.append(
-                {
-                    "no": idx,
-                    "kunci": kunci_asli,
-                    "jawaban": jawaban,
-                    "status": status,
-                    "catatan": catatan,
-                }
-            )
+    return {}, f"{err_terakhir} Skor dan koreksi tetap ditampilkan otomatis tanpa catatan AI."
 
-    jumlah_benar = sum(1 for r in rincian if r["status"] == "benar")
-    jumlah_salah = total_item - jumlah_benar
-    persen_benar = round((jumlah_benar / total_item) * 100, 1) if total_item else 0.0
-    persen_salah = round(100.0 - persen_benar, 1) if total_item else 0.0
-    motivasi = str(data_ai.get("motivasi", "")).strip()
 
+def buat_motivasi(persen_benar: float) -> str:
+    if persen_benar >= 100:
+        return "ممتاز! Semua jawaban benar. Pertahankan ketelitianmu dalam menulis hamzah!"
+    if persen_benar >= 70:
+        return "Bagus sekali! Sedikit lagi sempurna — fokus perhatikan nomor yang masih salah dan ulangi kembali."
+    if persen_benar >= 40:
+        return "Usaha yang bagus! Pelajari kembali kaidah hamzah pada nomor yang salah, lalu coba lagi."
+    return "Semangat! Perhatikan kunci jawaban dan kaidah hamzah di atas, lalu coba latihan sekali lagi."
+
+
+def hitung_ringkasan(rincian: list):
+    total = len(rincian)
+    benar = sum(1 for r in rincian if r["status"] == "benar")
+    salah = total - benar
+    persen_benar = round((benar / total) * 100, 1) if total else 0.0
+    persen_salah = round(100.0 - persen_benar, 1) if total else 0.0
     return {
         "rincian": rincian,
-        "total": total_item,
-        "benar": jumlah_benar,
-        "salah": jumlah_salah,
+        "total": total,
+        "benar": benar,
+        "salah": salah,
         "persen_benar": persen_benar,
         "persen_salah": persen_salah,
-        "motivasi": motivasi,
+        "motivasi": buat_motivasi(persen_benar),
     }
 
 
@@ -564,15 +831,17 @@ def halaman_latihan():
 
     info_level = data["level"][pilihan_level]
     items = info_level["items"]
+    tipe = info_level["tipe"]
     mode_penilaian = info_level["mode_penilaian"]
 
     st.caption(
-        f"Penilaian: **{mode_penilaian}**. Item yang tidak ditulis akan dihitung **salah**."
+        f"Penilaian: **{mode_penilaian}**. Harakat diabaikan, bentuk hamzah wajib tepat. "
+        "Item yang tidak ditulis dihitung **salah**."
     )
 
     placeholder_teks = (
         "اكتب الكلمات هنا (مفصولة بمسافة أو فاصلة أو سطر جديد)..."
-        if len(items) == 15
+        if tipe == "kata"
         else "اكتب الإجابة مرقمة (١. ... ٢. ...) هنا..."
     )
 
@@ -592,135 +861,135 @@ def halaman_latihan():
                 "الرجاء كتابة الإجابة أولاً قبل الضغط على زر التصحيح. "
                 "(Silakan tulis jawaban terlebih dahulu.)"
             )
+            tampilkan_footer()
+            return
+
+        # 1. Penilaian instan di Python (< 0,1 detik)
+        if tipe == "kata":
+            rincian = evaluasi_kata_lokal(items, jawaban_siswa)
         else:
+            rincian = evaluasi_kalimat_atau_teks_lokal(items, jawaban_siswa, tipe)
+
+        # 2. AI hanya dipanggil untuk menjelaskan item yang salah ditulis (bukan item benar/kosong)
+        item_salah_dijawab = [
+            it for it in rincian if it["status"] == "salah" and it["jawaban"] != "(Tidak dijawab)"
+        ]
+        info_ai_fallback = None
+        if item_salah_dijawab:
             api_key = get_secret("GEMINI_API_KEY")
-            if is_placeholder(api_key):
-                st.error(
-                    "⚠️ `GEMINI_API_KEY` belum diisi dengan API key asli di Streamlit Cloud "
-                    "(Settings → Secrets). Silakan ambil API key di [aistudio.google.com/apikey](https://aistudio.google.com/apikey)."
-                )
-                tampilkan_footer()
-                return
+            with st.spinner("Menyiapkan penjelasan kaidah hamzah dengan AI..."):
+                catatan_ai, info_ai_fallback = perkaya_penjelasan_dengan_ai(api_key, item_salah_dijawab)
+            for it in rincian:
+                if it["no"] in catatan_ai:
+                    it["catatan"] = catatan_ai[it["no"]]
 
-            client = genai.Client(api_key=api_key)
-            with st.spinner("جاري التصحيح... (Sedang mengoreksi dengan AI...)"):
-                data_ai, err_ai = koreksi_dengan_ai(
-                    client=client,
-                    judul=data["judul"],
-                    nama_level=pilihan_level,
-                    mode_penilaian=mode_penilaian,
-                    items=items,
-                    jawaban_siswa=jawaban_siswa,
-                )
+        hasil = hitung_ringkasan(rincian)
 
-            if err_ai:
-                st.error(f"⚠️ {err_ai}")
+        st.success("✅ تم التصحيح! (Selesai dikoreksi!)")
+        if info_ai_fallback:
+            st.caption(f"ℹ️ {info_ai_fallback}")
+
+        pb = hasil["persen_benar"]
+        ps = hasil["persen_salah"]
+        label_pb = fmt_pct(pb) if pb >= 14 else ""
+        label_ps = fmt_pct(ps) if ps >= 14 else ""
+
+        st.markdown(
+            f"""
+            <div class="stat-grid">
+                <div class="stat-card">
+                    <div class="stat-label">Total Dinilai</div>
+                    <div class="stat-value">{hasil['total']}</div>
+                </div>
+                <div class="stat-card ok">
+                    <div class="stat-label">Benar</div>
+                    <div class="stat-value">{hasil['benar']}</div>
+                </div>
+                <div class="stat-card err">
+                    <div class="stat-label">Salah</div>
+                    <div class="stat-value">{hasil['salah']}</div>
+                </div>
+                <div class="stat-card ok">
+                    <div class="stat-label">% Kebenaran</div>
+                    <div class="stat-value">{fmt_pct(pb)}</div>
+                </div>
+                <div class="stat-card err">
+                    <div class="stat-label">% Kesalahan</div>
+                    <div class="stat-value">{fmt_pct(ps)}</div>
+                </div>
+            </div>
+            <div class="progress-wrap">
+                <div class="progress-ok" style="width:{pb}%;">{label_pb}</div>
+                <div class="progress-err" style="width:{ps}%;">{label_ps}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("### Rincian Koreksi")
+        daftar_nomor_salah = []
+        for item in hasil["rincian"]:
+            cls = "ok" if item["status"] == "benar" else "err"
+            ikon = "✅ Benar" if item["status"] == "benar" else "❌ Salah"
+            if item["status"] == "salah":
+                daftar_nomor_salah.append(str(item["no"]))
+
+            kunci_aman = html.escape(item["kunci"])
+            jawab_aman = html.escape(item["jawaban"])
+            catatan_aman = html.escape(item["catatan"])
+            blok_catatan = (
+                f"<div class='note-line'><strong>Catatan:</strong> {catatan_aman}</div>"
+                if catatan_aman
+                else ""
+            )
+
+            st.markdown(
+                f"""
+                <div class="item-card {cls}">
+                    <div class="note-line" style="margin-top:0; font-weight:700;">
+                        Nomor {item['no']} — {ikon}
+                    </div>
+                    <div class="note-line" style="margin-bottom:0; color:#667;">Kunci jawaban:</div>
+                    <div class="arabic-line">{kunci_aman}</div>
+                    <div class="note-line" style="margin-bottom:0; color:#667;">Jawabanmu:</div>
+                    <div class="arabic-line">{jawab_aman}</div>
+                    {blok_catatan}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        if hasil["motivasi"]:
+            st.info(f"💬 {hasil['motivasi']}")
+
+        ringkasan = (
+            "Benar semua."
+            if not daftar_nomor_salah
+            else f"Nomor salah: {', '.join(daftar_nomor_salah)}"
+        )
+        gsheet_url = get_secret("GSHEET_WEBAPP_URL")
+        admin_password = get_secret("ADMIN_PASSWORD")
+        if gsheet_url and not is_placeholder(gsheet_url):
+            tersimpan, err_save = simpan_ke_gsheet(
+                gsheet_url,
+                admin_password,
+                {
+                    "bab": bab,
+                    "latihan": latihan,
+                    "level": pilihan_level,
+                    "jawaban": jawaban_siswa.strip(),
+                    "benar": hasil["benar"],
+                    "salah": hasil["salah"],
+                    "total": hasil["total"],
+                    "persen_benar": hasil["persen_benar"],
+                    "persen_salah": hasil["persen_salah"],
+                    "ringkasan": ringkasan,
+                },
+            )
+            if tersimpan:
+                st.caption("🗂️ Hasil pengerjaanmu sudah tercatat.")
             else:
-                hasil = hitung_statistik(items, data_ai)
-
-                st.success("✅ تم التصحيح! (Selesai dikoreksi!)")
-
-                pb = hasil["persen_benar"]
-                ps = hasil["persen_salah"]
-                label_pb = fmt_pct(pb) if pb >= 14 else ""
-                label_ps = fmt_pct(ps) if ps >= 14 else ""
-
-                st.markdown(
-                    f"""
-                    <div class="stat-grid">
-                        <div class="stat-card">
-                            <div class="stat-label">Total Dinilai</div>
-                            <div class="stat-value">{hasil['total']}</div>
-                        </div>
-                        <div class="stat-card ok">
-                            <div class="stat-label">Benar</div>
-                            <div class="stat-value">{hasil['benar']}</div>
-                        </div>
-                        <div class="stat-card err">
-                            <div class="stat-label">Salah</div>
-                            <div class="stat-value">{hasil['salah']}</div>
-                        </div>
-                        <div class="stat-card ok">
-                            <div class="stat-label">% Kebenaran</div>
-                            <div class="stat-value">{fmt_pct(pb)}</div>
-                        </div>
-                        <div class="stat-card err">
-                            <div class="stat-label">% Kesalahan</div>
-                            <div class="stat-value">{fmt_pct(ps)}</div>
-                        </div>
-                    </div>
-                    <div class="progress-wrap">
-                        <div class="progress-ok" style="width:{pb}%;">{label_pb}</div>
-                        <div class="progress-err" style="width:{ps}%;">{label_ps}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-                st.markdown("### Rincian Koreksi")
-                daftar_nomor_salah = []
-                for item in hasil["rincian"]:
-                    cls = "ok" if item["status"] == "benar" else "err"
-                    ikon = "✅ Benar" if item["status"] == "benar" else "❌ Salah"
-                    if item["status"] == "salah":
-                        daftar_nomor_salah.append(str(item["no"]))
-
-                    kunci_aman = html.escape(item["kunci"])
-                    jawab_aman = html.escape(item["jawaban"])
-                    catatan_aman = html.escape(item["catatan"])
-                    blok_catatan = (
-                        f"<div class='note-line'><strong>Catatan:</strong> {catatan_aman}</div>"
-                        if catatan_aman
-                        else ""
-                    )
-
-                    st.markdown(
-                        f"""
-                        <div class="item-card {cls}">
-                            <div class="note-line" style="margin-top:0; font-weight:700;">
-                                Nomor {item['no']} — {ikon}
-                            </div>
-                            <div class="note-line" style="margin-bottom:0; color:#667;">Kunci jawaban:</div>
-                            <div class="arabic-line">{kunci_aman}</div>
-                            <div class="note-line" style="margin-bottom:0; color:#667;">Jawabanmu:</div>
-                            <div class="arabic-line">{jawab_aman}</div>
-                            {blok_catatan}
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
-
-                if hasil["motivasi"]:
-                    st.info(f"💬 {hasil['motivasi']}")
-
-                ringkasan = (
-                    "Benar semua."
-                    if not daftar_nomor_salah
-                    else f"Nomor salah: {', '.join(daftar_nomor_salah)}"
-                )
-                gsheet_url = get_secret("GSHEET_WEBAPP_URL")
-                admin_password = get_secret("ADMIN_PASSWORD")
-                if gsheet_url and not is_placeholder(gsheet_url):
-                    tersimpan, err_save = simpan_ke_gsheet(
-                        gsheet_url,
-                        admin_password,
-                        {
-                            "bab": bab,
-                            "latihan": latihan,
-                            "level": pilihan_level,
-                            "jawaban": jawaban_siswa.strip(),
-                            "benar": hasil["benar"],
-                            "salah": hasil["salah"],
-                            "total": hasil["total"],
-                            "persen_benar": hasil["persen_benar"],
-                            "persen_salah": hasil["persen_salah"],
-                            "ringkasan": ringkasan,
-                        },
-                    )
-                    if tersimpan:
-                        st.caption("🗂️ Hasil pengerjaanmu sudah tercatat.")
-                    else:
-                        st.caption(f"⚠️ Hasil belum tersimpan ke rekap admin: {err_save}")
+                st.caption(f"⚠️ Hasil belum tersimpan ke rekap admin: {err_save}")
 
     tampilkan_footer()
 
